@@ -206,12 +206,44 @@ pub fn site_url(id: &str) -> Result<String, LichessError> {
     Ok(url.into())
 }
 
-fn request(client: &Client, method: Method, url: Url, token: &str) -> reqwest::RequestBuilder {
+fn request_with_accept(
+    client: &Client,
+    method: Method,
+    url: Url,
+    token: &str,
+    accept: &str,
+) -> reqwest::RequestBuilder {
     client
         .request(method, url)
         .bearer_auth(token)
-        .header("Accept", "application/x-ndjson, application/json")
+        .header("Accept", accept)
         .header("User-Agent", "QueenUI/0.1 (Lichess bot manager)")
+}
+
+/// Authenticated JSON request. Lichess's `HTTPRequest.acceptsJson` checks
+/// `Accept.startsWith("application/json")` inside `ResponseBuilder.negotiate`
+/// (including `rateLimited`), so JSON endpoints must advertise
+/// `application/json` rather than leading with `application/x-ndjson`.
+fn request(client: &Client, method: Method, url: Url, token: &str) -> reqwest::RequestBuilder {
+    request_with_accept(client, method, url, token, "application/json")
+}
+
+/// Authenticated NDJSON stream request. Putting `application/json` first keeps
+/// Lichess's `startsWith("application/json")` error negotiation returning JSON
+/// 429 rate-limit responses instead of HTTP 406 while still advertising NDJSON.
+fn stream_request(
+    client: &Client,
+    method: Method,
+    url: Url,
+    token: &str,
+) -> reqwest::RequestBuilder {
+    request_with_accept(
+        client,
+        method,
+        url,
+        token,
+        "application/json, application/x-ndjson",
+    )
 }
 
 fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
@@ -581,7 +613,7 @@ pub async fn event_stream(
     client: &Client,
     token: &str,
 ) -> Result<Response, LichessError> {
-    let response = request(
+    let response = stream_request(
         client,
         Method::GET,
         api_url(base, &["stream", "event"])?,
@@ -599,7 +631,7 @@ pub async fn game_stream(
     token: &str,
     game_id: &str,
 ) -> Result<Response, LichessError> {
-    let response = request(
+    let response = stream_request(
         client,
         Method::GET,
         api_url(base, &["bot", "game", "stream", game_id])?,
@@ -866,8 +898,10 @@ pub async fn decline_challenge(
 mod tests {
     use super::{
         accept_challenge, account, actionable_missing_scope_message, api_url, append_ndjson_chunk,
-        create_challenge, default_api_base, outgoing_challenges, parse_json_retry_after,
-        parse_retry_after, site_url, take_lines, validate_username, LichessErrorKind,
+        cancel_challenge, create_challenge, decline_challenge, default_api_base, event_stream,
+        export_games, game_stream, ongoing_game_ids, online_bots, outgoing_challenges,
+        parse_json_retry_after, parse_retry_after, play_move, resign, site_url, take_lines,
+        validate_username, LichessErrorKind,
     };
     use crate::models::ChallengeRequest;
     use crate::test_support::{ScriptReply, ScriptedHttp};
@@ -1127,5 +1161,144 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, LichessErrorKind::Transport);
         assert!(error.ambiguous_write);
+    }
+
+    #[tokio::test]
+    async fn sends_lichess_compatible_accept_headers_per_endpoint() {
+        let http = ScriptedHttp::start().await;
+        let client = reqwest::Client::new();
+        http.push(
+            "GET",
+            "/api/account",
+            ScriptReply::Json(
+                reqwest::StatusCode::OK,
+                r#"{"id":"bot","username":"Bot","title":"BOT"}"#.into(),
+            ),
+        );
+        http.push(
+            "POST",
+            "/api/challenge/Opponent",
+            ScriptReply::Json(
+                reqwest::StatusCode::OK,
+                r#"{"challenge":{"id":"c1","status":"created"}}"#.into(),
+            ),
+        );
+        http.push(
+            "GET",
+            "/api/challenge",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"out":[]}"#.into()),
+        );
+        http.push(
+            "GET",
+            "/api/account/playing",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"nowPlaying":[]}"#.into()),
+        );
+        http.push(
+            "POST",
+            "/api/challenge/c1/accept",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"ok":true}"#.into()),
+        );
+        http.push(
+            "POST",
+            "/api/challenge/c1/cancel",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"ok":true}"#.into()),
+        );
+        http.push(
+            "POST",
+            "/api/challenge/c1/decline",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"ok":true}"#.into()),
+        );
+        http.push(
+            "POST",
+            "/api/bot/game/g1/move/e2e4",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"ok":true}"#.into()),
+        );
+        http.push(
+            "POST",
+            "/api/bot/game/g1/resign",
+            ScriptReply::Json(reqwest::StatusCode::OK, r#"{"ok":true}"#.into()),
+        );
+        http.push(
+            "GET",
+            "/api/stream/event",
+            ScriptReply::Json(reqwest::StatusCode::OK, String::new()),
+        );
+        http.push(
+            "GET",
+            "/api/bot/game/stream/g1",
+            ScriptReply::Json(reqwest::StatusCode::OK, String::new()),
+        );
+        http.push(
+            "GET",
+            "/api/bot/online",
+            ScriptReply::Json(reqwest::StatusCode::OK, String::new()),
+        );
+        http.push(
+            "GET",
+            "/api/games/user/Opponent",
+            ScriptReply::Json(reqwest::StatusCode::OK, String::new()),
+        );
+
+        account(&http.base(), &client, "token").await.unwrap();
+        create_challenge(&http.base(), &client, "token", &challenge_request())
+            .await
+            .unwrap();
+        outgoing_challenges(&http.base(), &client, "token")
+            .await
+            .unwrap();
+        ongoing_game_ids(&http.base(), &client, "token")
+            .await
+            .unwrap();
+        accept_challenge(&http.base(), &client, "token", "c1")
+            .await
+            .unwrap();
+        cancel_challenge(&http.base(), &client, "token", "c1")
+            .await
+            .unwrap();
+        decline_challenge(&http.base(), &client, "token", "c1", "generic")
+            .await
+            .unwrap();
+        play_move(&http.base(), &client, "token", "g1", "e2e4")
+            .await
+            .unwrap();
+        resign(&http.base(), &client, "token", "g1").await.unwrap();
+        event_stream(&http.base(), &client, "token").await.unwrap();
+        game_stream(&http.base(), &client, "token", "g1")
+            .await
+            .unwrap();
+        online_bots(&http.base(), &client).await.unwrap();
+        export_games(&http.base(), &client, "token", "Opponent", 10)
+            .await
+            .unwrap();
+
+        let requests = http.requests();
+        let actual: Vec<(&str, Option<&str>)> = requests
+            .iter()
+            .map(|r| (r.path.as_str(), r.accept.as_deref()))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("/api/account", Some("application/json")),
+                ("/api/challenge/Opponent", Some("application/json")),
+                ("/api/challenge", Some("application/json")),
+                ("/api/account/playing", Some("application/json")),
+                ("/api/challenge/c1/accept", Some("application/json")),
+                ("/api/challenge/c1/cancel", Some("application/json")),
+                ("/api/challenge/c1/decline", Some("application/json")),
+                ("/api/bot/game/g1/move/e2e4", Some("application/json")),
+                ("/api/bot/game/g1/resign", Some("application/json")),
+                (
+                    "/api/stream/event",
+                    Some("application/json, application/x-ndjson"),
+                ),
+                (
+                    "/api/bot/game/stream/g1",
+                    Some("application/json, application/x-ndjson"),
+                ),
+                ("/api/bot/online", Some("application/x-ndjson")),
+                ("/api/games/user/Opponent", Some("application/x-ndjson")),
+            ]
+        );
     }
 }

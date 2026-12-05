@@ -123,6 +123,7 @@ pub(crate) enum ScriptReply {
 pub(crate) struct RecordedRequest {
     pub method: String,
     pub path: String,
+    pub accept: Option<String>,
 }
 
 type RouteKey = (String, String);
@@ -218,6 +219,11 @@ async fn scripted_response(
         request.method().as_str().to_string(),
         request.uri().path().to_string(),
     );
+    let accept = request
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     state
         .requests
         .lock()
@@ -225,6 +231,7 @@ async fn scripted_response(
         .push(RecordedRequest {
             method: key.0.clone(),
             path: key.1.clone(),
+            accept,
         });
     let reply = state
         .replies
